@@ -18,7 +18,6 @@ LOCAL_BASE = Path.home() / "Desktop" / "QuranVideos"
 BASE_DIR = SCRIPT_DIR if (SCRIPT_DIR / "backgrounds").exists() or os.environ.get("GITHUB_ACTIONS") else LOCAL_BASE
 BG_DIR = BASE_DIR / "backgrounds"
 OUT_DIR = BASE_DIR / "output"
-HISTORY_FILE = BASE_DIR / "history.json"
 
 # ========================
 # أبعاد الجودة العالية (4K عمودي 30 إطار — مناسب لتيليجرام والمنصات)
@@ -28,7 +27,13 @@ HEIGHT = 3840
 FPS = 30
 
 # ========================
-# قراء EveryAyah الإضافيون (آية بآية)
+# استبعاد القراء الأربعة المطلوب إلغاؤهم
+# ========================
+EXCLUDED_RECITER_IDS = {4, 5, 6, 8, 9, 12}
+EXCLUDED_KEYWORDS = ("الحصري", "الشاطري", "المنشاوي", "الرفاعي")
+
+# ========================
+# قراء إضافيون موثوقون بصيغة آية بآية (EveryAyah)
 # ========================
 EVERYAYAH_RECITERS = [
     ("ياسر الدوسري", "everyayah", "Yasser_Ad-Dussary_128kbps"),
@@ -38,15 +43,16 @@ EVERYAYAH_RECITERS = [
 
 FALLBACK_QURANCOM_RECITERS = [
     ("مشاري راشد العفاسي", "qurancom", 7),
-    ("محمود خليل الحصري", "qurancom", 6),
     ("عبد الباسط عبد الصمد", "qurancom", 2),
     ("عبد الرحمن السديس", "qurancom", 3),
-    ("أبو بكر الشاطري", "qurancom", 4),
-    ("محمد صديق المنشاوي", "qurancom", 9),
-    ("هاني الرفاعي", "qurancom", 5),
     ("سعود الشريم", "qurancom", 10),
     ("سعد الغامدي", "qurancom", 13),
 ]
+
+# ========================
+# القرآن الكريم كاملاً ما عدا جزء عمّ (من سورة الفاتحة 1 إلى المرسلات 77)
+# ========================
+MAX_SURAH_ID = 77
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -83,12 +89,21 @@ def http_get_json(url: str) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_all_chapters() -> list[dict]:
+def fetch_chapters_without_juz_amma() -> list[dict]:
     data = http_get_json("https://api.quran.com/api/v4/chapters?language=ar")
-    chapters = data.get("chapters", [])
+    chapters = [
+        c for c in data.get("chapters", [])
+        if 1 <= int(c["id"]) <= MAX_SURAH_ID
+    ]
     if not chapters:
-        raise RuntimeError("تعذر جلب قائمة سور القرآن الكريم.")
+        raise RuntimeError("تعذر جلب سور القرآن الكريم.")
     return chapters
+
+
+def is_excluded_reciter(rid: int, name: str) -> bool:
+    if rid in EXCLUDED_RECITER_IDS:
+        return True
+    return any(kw in name for kw in EXCLUDED_KEYWORDS)
 
 
 def fetch_all_reciters() -> list[tuple[str, str, str | int]]:
@@ -98,9 +113,9 @@ def fetch_all_reciters() -> list[tuple[str, str, str | int]]:
         for r in data.get("recitations", []):
             rid = r.get("id")
             tname = (r.get("translated_name") or {}).get("name")
-            name = tname or r.get("reciter_name")
+            name = tname or r.get("reciter_name") or ""
             style = r.get("style")
-            if rid and name:
+            if rid and name and not is_excluded_reciter(int(rid), name):
                 label = f"{name} ({style})" if style else name
                 reciters.append((label, "qurancom", int(rid)))
     except Exception:
@@ -626,7 +641,7 @@ def build_video():
     if not browser_path:
         raise RuntimeError("لم يتم العثور على Google Chrome أو Microsoft Edge.")
 
-    chapters = fetch_all_chapters()
+    chapters = fetch_chapters_without_juz_amma()
     reciters = fetch_all_reciters()
     bg_list = get_all_backgrounds()
 
