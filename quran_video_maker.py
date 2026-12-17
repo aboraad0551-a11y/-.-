@@ -15,12 +15,23 @@ from pathlib import Path
 # ========================
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOCAL_BASE = Path.home() / "Desktop" / "QuranVideos"
-BASE_DIR = SCRIPT_DIR if (SCRIPT_DIR / "backgrounds").exists() or os.environ.get("GITHUB_ACTIONS") else LOCAL_BASE
+BASE_DIR = (
+    SCRIPT_DIR
+    if (SCRIPT_DIR / "backgrounds").exists() or os.environ.get("GITHUB_ACTIONS")
+    else LOCAL_BASE
+)
 BG_DIR = BASE_DIR / "backgrounds"
 OUT_DIR = BASE_DIR / "output"
 
 # ========================
-# أبعاد الجودة العالية (4K عمودي 30 إطار — مناسب لتيليجرام والمنصات)
+# بيانات القناة (تظهر أسفل الفيديو بشكل مختصر)
+# ========================
+CHANNEL_NAME = "أبو رعد البعداني"
+CHANNEL_DISPLAY_URL = "@أبورعد_البعداني"
+CHANNEL_FULL_URL = "https://www.youtube.com/@%D8%A3%D8%A8%D9%88%D8%B1%D8%B9%D8%AF_%D8%A7%D9%84%D8%A8%D8%B9%D8%AF%D8%A7%D9%86%D9%8A"
+
+# ========================
+# أبعاد الجودة العالية (4K عمودي 30 إطار — مناسب لتيليجرام ويوتيوب شورتس والمنصات)
 # ========================
 WIDTH = 2160
 HEIGHT = 3840
@@ -92,8 +103,7 @@ def http_get_json(url: str) -> dict:
 def fetch_chapters_without_juz_amma() -> list[dict]:
     data = http_get_json("https://api.quran.com/api/v4/chapters?language=ar")
     chapters = [
-        c for c in data.get("chapters", [])
-        if 1 <= int(c["id"]) <= MAX_SURAH_ID
+        c for c in data.get("chapters", []) if 1 <= int(c["id"]) <= MAX_SURAH_ID
     ]
     if not chapters:
         raise RuntimeError("تعذر جلب سور القرآن الكريم.")
@@ -109,7 +119,9 @@ def is_excluded_reciter(rid: int, name: str) -> bool:
 def fetch_all_reciters() -> list[tuple[str, str, str | int]]:
     reciters: list[tuple[str, str, str | int]] = list(EVERYAYAH_RECITERS)
     try:
-        data = http_get_json("https://api.quran.com/api/v4/resources/recitations?language=ar")
+        data = http_get_json(
+            "https://api.quran.com/api/v4/resources/recitations?language=ar"
+        )
         for r in data.get("recitations", []):
             rid = r.get("id")
             tname = (r.get("translated_name") or {}).get("name")
@@ -123,18 +135,13 @@ def fetch_all_reciters() -> list[tuple[str, str, str | int]]:
     return reciters
 
 
-def fetch_verse_words(surah: int, ayah: int) -> list[str]:
-    url = f"https://api.quran.com/api/v4/verses/by_key/{surah}:{ayah}?words=true&word_fields=text_uthmani"
+def fetch_verse_text_uthmani(surah: int, ayah: int) -> str:
+    url = f"https://api.quran.com/api/v4/quran/verses/uthmani?verse_key={surah}:{ayah}"
     data = http_get_json(url)
-    words_raw = data.get("verse", {}).get("words", [])
-    words = [
-        w["text_uthmani"].strip()
-        for w in words_raw
-        if w.get("char_type_name") != "end" and w.get("text_uthmani")
-    ]
-    if not words:
-        raise RuntimeError(f"تعذر جلب كلمات الآية {surah}:{ayah}")
-    return words
+    verses = data.get("verses", [])
+    if not verses or not verses[0].get("text_uthmani"):
+        raise RuntimeError(f"تعذر جلب النص العثماني للآية {surah}:{ayah}")
+    return verses[0]["text_uthmani"].strip()
 
 
 def fetch_surah_audio_and_timestamps(reciter_id: int, surah: int, tmp: Path):
@@ -183,15 +190,6 @@ def slice_ayah_audio(full_mp3: Path, verse_ts: dict, dest_mp3: Path):
         capture_output=True,
     )
 
-    segments = []
-    for seg in verse_ts.get("segments", []):
-        if len(seg) >= 3:
-            w_idx = int(seg[0]) - 1
-            w_start = max(0.0, (float(seg[1]) - start_ms) / 1000.0)
-            w_end = max(w_start + 0.08, (float(seg[2]) - start_ms) / 1000.0)
-            segments.append((w_idx, w_start, w_end))
-    return segments
-
 
 def get_audio_duration(audio_path: Path) -> float:
     cmd = [
@@ -208,42 +206,159 @@ def get_audio_duration(audio_path: Path) -> float:
     return float(res.stdout.strip())
 
 
-def compute_font_size(words: list[str]) -> int:
-    total_chars = sum(len(w) for w in words)
-    if total_chars > 220:
-        return 88
-    if total_chars > 140:
-        return 104
-    if total_chars > 95:
-        return 120
-    if total_chars > 65:
-        return 138
-    if total_chars > 40:
-        return 156
-    return 172
+# ========================
+# تحليل ألوان وسطوع الخلفية تلقائياً لضمان وضوح النص 100%
+# ========================
+def analyze_region_rgb(bg_media: Path | None) -> tuple[float, float, float, float, float]:
+    """
+    تُرجع (متوسط_R, متوسط_G, متوسط_B, متوسط_السطوع, تباين_السطوع)
+    لمنطقة الوسط التي تظهر فيها الآية القرآنية دون أي مكتبات إضافية.
+    """
+    if not bg_media or not bg_media.exists():
+        return (10.0, 22.0, 32.0, 20.0, 5.0)
+
+    sample_w, sample_h = 36, 64
+    cmd = ["ffmpeg", "-v", "error"]
+    if bg_media.suffix.lower() in VIDEO_EXTS:
+        cmd.extend(["-ss", "1.0"])
+    cmd.extend(
+        [
+            "-i",
+            str(bg_media),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={sample_w}:{sample_h}:force_original_aspect_ratio=increase,crop={sample_w}:{sample_h}",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ]
+    )
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, check=True)
+        raw = res.stdout
+    except Exception:
+        return (20.0, 28.0, 36.0, 26.0, 10.0)
+
+    if len(raw) < sample_w * sample_h * 3:
+        return (20.0, 28.0, 36.0, 26.0, 10.0)
+
+    rs, gs, bs, lums = [], [], [], []
+    y_start, y_end = int(sample_h * 0.25), int(sample_h * 0.75)
+    x_start, x_end = int(sample_w * 0.12), int(sample_w * 0.88)
+
+    for y in range(y_start, y_end):
+        for x in range(x_start, x_end):
+            idx = (y * sample_w + x) * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            rs.append(r)
+            gs.append(g)
+            bs.append(b)
+            lums.append(0.299 * r + 0.587 * g + 0.114 * b)
+
+    count = max(1, len(lums))
+    avg_r = sum(rs) / count
+    avg_g = sum(gs) / count
+    avg_b = sum(bs) / count
+    avg_l = sum(lums) / count
+    var_l = sum((l - avg_l) ** 2 for l in lums) / count
+    std_l = var_l**0.5
+    return (avg_r, avg_g, avg_b, avg_l, std_l)
 
 
-def render_word_state_png(
+def choose_adaptive_palette(bg_media: Path | None) -> dict[str, str]:
+    avg_r, avg_g, avg_b, avg_l, std_l = analyze_region_rgb(bg_media)
+    is_light = avg_l >= 145
+    is_mixed = std_l >= 42
+
+    if is_light:
+        # خلفية فاتحة أو بيضاء → نص داكن متباين بعيد عن لون الخلفية
+        if avg_g > avg_r + 12 and avg_g > avg_b + 10:
+            text_color = "#0C1B33"
+            accent_color = "#7A2E0E"
+        elif avg_b > avg_r + 15:
+            text_color = "#092A22"
+            accent_color = "#7C4D00"
+        else:
+            text_color = "#0B2E26"
+            accent_color = "#8A4F00"
+
+        meta_color = "#14212B"
+        stroke_color = "rgba(255, 255, 255, 0.45)"
+        text_shadow = "0 6px 28px rgba(255, 255, 255, 0.92), 0 0 18px rgba(255, 255, 255, 0.80)"
+        scrim_bg = (
+            "radial-gradient(circle at center, rgba(255,255,255,0.68) 0%, rgba(255,255,255,0.34) 68%, rgba(255,255,255,0) 100%)"
+            if is_mixed
+            else "radial-gradient(circle at center, rgba(255,255,255,0.42) 0%, rgba(255,255,255,0.14) 70%, rgba(255,255,255,0) 100%)"
+        )
+        pill_bg = "rgba(255, 255, 255, 0.72)"
+        pill_border = "rgba(15, 35, 30, 0.22)"
+        pill_shadow = "0 4px 16px rgba(255, 255, 255, 0.65)"
+    else:
+        # خلفية داكنة → نص فاتح/ذهبي دافئ متباين مع لون الخلفية
+        if avg_r > avg_b + 25 and avg_g > avg_b + 10:
+            text_color = "#FFFFFF"
+            accent_color = "#E8F4FF"
+        else:
+            text_color = "#FFF8E7"
+            accent_color = "#F4D06F"
+
+        meta_color = "#FFFFFF"
+        stroke_color = "rgba(0, 0, 0, 0.28)"
+        text_shadow = "0 10px 42px rgba(0, 0, 0, 0.96), 0 0 22px rgba(0, 0, 0, 0.72)"
+        scrim_bg = (
+            "radial-gradient(circle at center, rgba(5,10,16,0.62) 0%, rgba(5,10,16,0.28) 68%, rgba(0,0,0,0) 100%)"
+            if is_mixed
+            else "radial-gradient(circle at center, rgba(5,10,16,0.34) 0%, rgba(5,10,16,0.10) 70%, rgba(0,0,0,0) 100%)"
+        )
+        pill_bg = "rgba(0, 0, 0, 0.46)"
+        pill_border = "rgba(255, 255, 255, 0.20)"
+        pill_shadow = "0 6px 20px rgba(0, 0, 0, 0.92)"
+
+    return {
+        "mode": "فاتح" if is_light else "داكن",
+        "text_color": text_color,
+        "accent_color": accent_color,
+        "meta_color": meta_color,
+        "stroke_color": stroke_color,
+        "text_shadow": text_shadow,
+        "scrim_bg": scrim_bg,
+        "pill_bg": pill_bg,
+        "pill_border": pill_border,
+        "pill_shadow": pill_shadow,
+        "avg_l": f"{avg_l:.0f}",
+        "std_l": f"{std_l:.0f}",
+    }
+
+
+def compute_font_size(verse_text: str) -> int:
+    length = len(verse_text)
+    if length > 280:
+        return 84
+    if length > 200:
+        return 98
+    if length > 140:
+        return 112
+    if length > 95:
+        return 128
+    if length > 60:
+        return 146
+    return 164
+
+
+def render_static_verse_png(
     browser_path: str,
-    words: list[str],
-    active_idx: int,
+    verse_text: str,
     surah_name: str,
     ayah: int,
-    reciter_name: str,
+    palette: dict[str, str],
     out_png: Path,
 ):
-    font_size = compute_font_size(words)
+    font_size = compute_font_size(verse_text)
     ayah_num_ar = to_arabic_num(ayah)
-    spans = []
-    for i, word in enumerate(words):
-        if i < active_idx:
-            cls = "word read"
-        elif i == active_idx:
-            cls = "word active"
-        else:
-            cls = "word upcoming"
-        spans.append(f'<span class="{cls}">{word}</span>')
-    words_html = " ".join(spans)
 
     html_content = f"""<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -263,64 +378,103 @@ def render_word_state_png(
     overflow: hidden;
     position: relative;
   }}
+
+  /* الأعلى: اسم السورة ورقم الآية فقط */
+  .top-header {{
+    position: absolute;
+    top: 175px;
+    left: 50%;
+    transform: translateX(-50%);
+    text-align: center;
+    padding: 22px 64px;
+    border-radius: 999px;
+    background: {palette["pill_bg"]};
+    border: 2px solid {palette["pill_border"]};
+    box-shadow: {palette["pill_shadow"]};
+    white-space: nowrap;
+  }}
+  .surah-title {{
+    font-family: 'Cairo', 'Segoe UI', sans-serif;
+    font-size: 58px;
+    font-weight: 700;
+    color: {palette["accent_color"]};
+    line-height: 1.3;
+  }}
+
+  /* الوسط: الآية القرآنية كاملة بخط عثماني كبير وواضح */
   .center-wrap {{
     position: absolute;
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    width: 1880px;
+    width: 1920px;
+    padding: 96px 72px;
     text-align: center;
+    background: {palette["scrim_bg"]};
+    border-radius: 68px;
   }}
   .ayah {{
     font-family: 'Scheherazade New', 'Amiri', 'Traditional Arabic', serif;
     font-weight: 700;
     font-size: {font_size}px;
-    line-height: 2.1;
+    line-height: 2.15;
+    color: {palette["text_color"]};
+    -webkit-text-stroke: 1.2px {palette["stroke_color"]};
+    text-shadow: {palette["text_shadow"]};
   }}
   .ayah-num {{
     display: inline-block;
     font-size: {int(font_size * 0.72)}px;
-    color: #F4D06F;
+    color: {palette["accent_color"]};
     margin-right: 16px;
-    text-shadow: 0 8px 34px rgba(0, 0, 0, 0.98);
+    text-shadow: {palette["text_shadow"]};
   }}
-  .word.read {{
-    color: #FFFFFF;
-    -webkit-text-stroke: 1.5px rgba(255, 255, 255, 0.25);
-    text-shadow: 0 12px 46px rgba(0, 0, 0, 0.98), 0 0 22px rgba(255, 255, 255, 0.22);
-  }}
-  .word.active {{
-    color: #FFE484;
-    -webkit-text-stroke: 2px rgba(255, 228, 132, 0.35);
-    text-shadow: 0 0 46px rgba(255, 215, 100, 0.85), 0 12px 48px rgba(0, 0, 0, 0.98);
-  }}
-  .word.upcoming {{
-    color: rgba(255, 255, 255, 0.42);
-    text-shadow: 0 10px 36px rgba(0, 0, 0, 0.92);
-  }}
-  .bottom-badge {{
+
+  /* الأسفل: اسم القناة والمعرّف المختصر */
+  .bottom-footer {{
     position: absolute;
-    bottom: 180px;
+    bottom: 165px;
     left: 50%;
     transform: translateX(-50%);
-    padding: 16px 46px;
+    text-align: center;
+    padding: 20px 58px;
     border-radius: 999px;
-    background: rgba(0, 0, 0, 0.42);
-    border: 2px solid rgba(255, 255, 255, 0.16);
-    font-family: 'Cairo', 'Segoe UI', sans-serif;
-    font-size: 44px;
-    font-weight: 700;
-    color: rgba(255, 255, 255, 0.88);
+    background: {palette["pill_bg"]};
+    border: 2px solid {palette["pill_border"]};
+    box-shadow: {palette["pill_shadow"]};
     white-space: nowrap;
-    text-shadow: 0 4px 16px rgba(0, 0, 0, 0.95);
+  }}
+  .channel-name {{
+    font-family: 'Cairo', 'Segoe UI', sans-serif;
+    font-size: 50px;
+    font-weight: 700;
+    color: {palette["accent_color"]};
+    line-height: 1.3;
+  }}
+  .channel-url {{
+    font-family: 'Cairo', 'Segoe UI', sans-serif;
+    font-size: 38px;
+    font-weight: 600;
+    color: {palette["meta_color"]};
+    direction: rtl;
+    opacity: 0.92;
+    margin-top: 2px;
   }}
 </style>
 </head>
 <body>
-  <div class="center-wrap">
-    <div class="ayah">{words_html} <span class="ayah-num">۝{ayah_num_ar}</span></div>
+  <div class="top-header">
+    <div class="surah-title">سورة {surah_name} • آية {ayah_num_ar}</div>
   </div>
-  <div class="bottom-badge">سورة {surah_name} • آية {ayah_num_ar} &nbsp;|&nbsp; {reciter_name}</div>
+
+  <div class="center-wrap">
+    <div class="ayah">{verse_text} <span class="ayah-num">۝{ayah_num_ar}</span></div>
+  </div>
+
+  <div class="bottom-footer">
+    <div class="channel-name">{CHANNEL_NAME}</div>
+    <div class="channel-url">{CHANNEL_DISPLAY_URL}</div>
+  </div>
 </body>
 </html>"""
 
@@ -341,65 +495,13 @@ def render_word_state_png(
     subprocess.run(cmd, check=True, capture_output=True)
 
 
-def build_synced_overlay_concat(
-    browser_path: str,
-    words: list[str],
-    segments: list[tuple[int, float, float]],
-    duration: float,
-    surah_name: str,
-    ayah: int,
-    reciter_name: str,
-    prefix: str,
-    tmp: Path,
-) -> Path:
-    word_times: dict[int, float] = {}
-    for w_idx, w_start, _ in segments:
-        if 0 <= w_idx < len(words) and w_idx not in word_times:
-            word_times[w_idx] = w_start
-
-    if len(word_times) < len(words):
-        step = max(0.25, (duration - 0.8) / max(1, len(words)))
-        timeline = [(i, i * step) for i in range(len(words))]
-    else:
-        timeline = sorted(word_times.items(), key=lambda x: x[1])
-
-    png_cache: dict[int, Path] = {}
-    slides_lines = []
-
-    first_start = timeline[0][1]
-    if first_start > 0.08:
-        intro_png = tmp / f"{prefix}_intro.png"
-        render_word_state_png(browser_path, words, -1, surah_name, ayah, reciter_name, intro_png)
-        slides_lines.append(f"file '{intro_png.as_posix()}'")
-        slides_lines.append(f"duration {first_start:.3f}")
-
-    for idx, (w_idx, t_start) in enumerate(timeline):
-        if w_idx not in png_cache:
-            p = tmp / f"{prefix}_w{w_idx}.png"
-            render_word_state_png(browser_path, words, w_idx, surah_name, ayah, reciter_name, p)
-            png_cache[w_idx] = p
-
-        next_t = timeline[idx + 1][1] if idx + 1 < len(timeline) else duration
-        dur = max(0.08, next_t - t_start)
-        slides_lines.append(f"file '{png_cache[w_idx].as_posix()}'")
-        slides_lines.append(f"duration {dur:.3f}")
-
-    final_png = tmp / f"{prefix}_final.png"
-    render_word_state_png(browser_path, words, len(words), surah_name, ayah, reciter_name, final_png)
-    slides_lines.append(f"file '{final_png.as_posix()}'")
-    slides_lines.append("duration 0.900")
-    slides_lines.append(f"file '{final_png.as_posix()}'")
-
-    concat_file = tmp / f"{prefix}_slides.txt"
-    concat_file.write_text("\n".join(slides_lines), encoding="utf-8")
-    return concat_file
-
-
 def get_all_backgrounds() -> list[Path]:
     if not BG_DIR.exists():
         return []
     allowed = VIDEO_EXTS | IMAGE_EXTS
-    files = [p for p in BG_DIR.iterdir() if p.is_file() and p.suffix.lower() in allowed]
+    files = [
+        p for p in BG_DIR.iterdir() if p.is_file() and p.suffix.lower() in allowed
+    ]
     random.shuffle(files)
     return files
 
@@ -407,61 +509,66 @@ def get_all_backgrounds() -> list[Path]:
 def render_verse_segment(
     browser_path: str,
     audio_path: Path,
-    segments: list[tuple[int, float, float]],
-    words: list[str],
+    verse_text: str,
     ayah: int,
     surah_name: str,
-    reciter_name: str,
     bg_media: Path | None,
     seg_out: Path,
     tmp: Path,
 ):
-    duration = get_audio_duration(audio_path) + 0.8
-
-    concat_file = build_synced_overlay_concat(
-        browser_path,
-        words,
-        segments,
-        duration,
-        surah_name,
-        ayah,
-        reciter_name,
-        f"a{ayah}",
-        tmp,
+    duration = get_audio_duration(audio_path) + 1.0
+    palette = choose_adaptive_palette(bg_media)
+    print(
+        f"  ← الآية {ayah}: خلفية {palette['mode']} (سطوع {palette['avg_l']}, تباين {palette['std_l']}) | لون الخط: {palette['text_color']}"
     )
 
-    fade_out_start = max(0.4, duration - 0.65)
+    overlay_png = tmp / f"overlay_a{ayah}.png"
+    render_static_verse_png(
+        browser_path,
+        verse_text,
+        surah_name,
+        ayah,
+        palette,
+        overlay_png,
+    )
+
+    fade_out_start = max(0.5, duration - 0.75)
 
     if bg_media and bg_media.suffix.lower() in VIDEO_EXTS:
         bg_inputs = ["-stream_loop", "-1", "-i", str(bg_media)]
         bg_filter = (
             f"[0:v]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-            f"crop={WIDTH}:{HEIGHT},eq=brightness=-0.16:contrast=1.06:saturation=1.10,fps={FPS}[bg];"
+            f"crop={WIDTH}:{HEIGHT},fps={FPS}[bg];"
         )
     elif bg_media and bg_media.suffix.lower() in IMAGE_EXTS:
         bg_inputs = ["-loop", "1", "-t", f"{duration:.2f}", "-i", str(bg_media)]
         bg_filter = (
             f"[0:v]scale=2560:4552:force_original_aspect_ratio=increase,"
             f"crop=2560:4552,"
-            f"zoompan=z='min(zoom+0.0009,1.16)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={WIDTH}x{HEIGHT}:fps={FPS},"
-            f"eq=brightness=-0.16:contrast=1.06:saturation=1.10[bg];"
+            f"zoompan=z='min(zoom+0.0008,1.15)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={WIDTH}x{HEIGHT}:fps={FPS}[bg];"
         )
     else:
-        bg_inputs = ["-f", "lavfi", "-i", f"color=c=#08141E:s={WIDTH}x{HEIGHT}:r={FPS}:d={duration:.2f}"]
+        bg_inputs = [
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=#0B1C26:s={WIDTH}x{HEIGHT}:r={FPS}:d={duration:.2f}",
+        ]
         bg_filter = "[0:v]hue=h='t*8',vignette=PI/4,format=yuv420p[bg];"
 
+    # صوت واضح وقوي وعميق مع صدى مسجد دافئ ومتزن
     audio_filter = (
         "[2:a]highpass=f=70,"
-        "bass=g=4.5:f=110:w=0.6,"
-        "equalizer=f=3200:t=q:w=1.2:g=3.0,"
-        "aecho=0.88:0.90:55|110:0.30|0.15,"
+        "bass=g=4.0:f=110:w=0.6,"
+        "equalizer=f=3200:t=q:w=1.2:g=2.8,"
+        "aecho=0.88:0.90:55|110:0.26|0.13,"
         "loudnorm=I=-11:TP=-1.0:LRA=9[aout]"
     )
 
     filter_complex = (
         bg_filter
-        + "[1:v]format=rgba[txt];"
-        + f"[bg][txt]overlay=(W-w)/2:(H-h)/2:shortest=1,fade=t=in:st=0:d=0.6,fade=t=out:st={fade_out_start:.2f}:d=0.6[vout];"
+        + f"[1:v]format=rgba,fade=t=in:st=0.0:d=0.7:alpha=1,fade=t=out:st={fade_out_start:.2f}:d=0.7:alpha=1[txt];"
+        + f"[bg][txt]overlay=(W-w)/2:(H-h)/2:shortest=1,fade=t=in:st=0.0:d=0.65,fade=t=out:st={fade_out_start:.2f}:d=0.65[vout];"
         + audio_filter
     )
 
@@ -469,12 +576,12 @@ def render_verse_segment(
         "ffmpeg",
         "-y",
         *bg_inputs,
-        "-f",
-        "concat",
-        "-safe",
-        "0",
+        "-loop",
+        "1",
+        "-t",
+        f"{duration:.2f}",
         "-i",
-        str(concat_file),
+        str(overlay_png),
         "-i",
         str(audio_path),
         "-filter_complex",
@@ -553,7 +660,11 @@ def send_to_telegram(video_path: Path, caption: str):
     body = bytearray()
     for key, val in fields.items():
         body.extend(f"--{boundary}\r\n".encode())
-        body.extend(f'Content-Disposition: form-data; name="{key}"\r\n\r\n{val}\r\n'.encode("utf-8"))
+        body.extend(
+            f'Content-Disposition: form-data; name="{key}"\r\n\r\n{val}\r\n'.encode(
+                "utf-8"
+            )
+        )
 
     body.extend(f"--{boundary}\r\n".encode())
     body.extend(
@@ -577,7 +688,9 @@ def send_to_telegram(video_path: Path, caption: str):
     print("تم إرسال الفيديو إلى تيليجرام بنجاح!")
 
 
-def pick_random_selection(chapters: list[dict], reciters: list[tuple[str, str, str | int]], tmp: Path):
+def pick_random_selection(
+    chapters: list[dict], reciters: list[tuple[str, str, str | int]], tmp: Path
+):
     for _ in range(8):
         chapter = random.choice(chapters)
         surah = int(chapter["id"])
@@ -587,11 +700,13 @@ def pick_random_selection(chapters: list[dict], reciters: list[tuple[str, str, s
         a_start = random.randint(1, verses_count)
 
         selected = []
-        total_words = 0
+        total_chars = 0
 
         if source_type == "qurancom":
             try:
-                full_mp3, ts_map = fetch_surah_audio_and_timestamps(int(reciter_ref), surah, tmp)
+                full_mp3, ts_map = fetch_surah_audio_and_timestamps(
+                    int(reciter_ref), surah, tmp
+                )
             except Exception:
                 continue
 
@@ -602,37 +717,39 @@ def pick_random_selection(chapters: list[dict], reciters: list[tuple[str, str, s
                 v_key = f"{surah}:{ayah}"
                 if v_key not in ts_map:
                     break
-                words = fetch_verse_words(surah, ayah)
-                if selected and (total_words + len(words) > 45):
+                verse_text = fetch_verse_text_uthmani(surah, ayah)
+                if selected and (total_chars + len(verse_text) > 260):
                     break
                 audio_path = tmp / f"ayah_{ayah}.mp3"
-                segments = slice_ayah_audio(full_mp3, ts_map[v_key], audio_path)
-                selected.append((ayah, words, audio_path, segments))
-                total_words += len(words)
-                if len(words) > 26:
+                slice_ayah_audio(full_mp3, ts_map[v_key], audio_path)
+                selected.append((ayah, verse_text, audio_path))
+                total_chars += len(verse_text)
+                if len(verse_text) > 180:
                     break
         else:
             for offset in range(3):
                 ayah = a_start + offset
                 if ayah > verses_count:
                     break
-                words = fetch_verse_words(surah, ayah)
-                if selected and (total_words + len(words) > 45):
+                verse_text = fetch_verse_text_uthmani(surah, ayah)
+                if selected and (total_chars + len(verse_text) > 260):
                     break
                 audio_path = tmp / f"ayah_{ayah}.mp3"
                 try:
                     download_everyayah_ayah(str(reciter_ref), surah, ayah, audio_path)
                 except Exception:
                     break
-                selected.append((ayah, words, audio_path, []))
-                total_words += len(words)
-                if len(words) > 26:
+                selected.append((ayah, verse_text, audio_path))
+                total_chars += len(verse_text)
+                if len(verse_text) > 180:
                     break
 
         if selected:
             return surah, surah_name, reciter_name, selected
 
-    raise RuntimeError("تعذر العثور على تلاوة متاحة بعد عدة محاولات، يرجى إعادة المحاولة.")
+    raise RuntimeError(
+        "تعذر العثور على تلاوة متاحة بعد عدة محاولات، يرجى إعادة المحاولة."
+    )
 
 
 def build_video():
@@ -647,10 +764,14 @@ def build_video():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        surah, surah_name, reciter_name, selected = pick_random_selection(chapters, reciters, tmp)
+        surah, surah_name, reciter_name, selected = pick_random_selection(
+            chapters, reciters, tmp
+        )
         a_start = selected[0][0]
         a_end = selected[-1][0]
-        print(f"جاري تجهيز: سورة {surah_name} ({surah}:{a_start}-{a_end}) - القارئ: {reciter_name}")
+        print(
+            f"جاري تجهيز: سورة {surah_name} ({surah}:{a_start}-{a_end}) - القارئ: {reciter_name}"
+        )
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_file = OUT_DIR / f"quran_s{surah}_a{a_start}-{a_end}_{timestamp}.mp4"
@@ -658,23 +779,21 @@ def build_video():
         segment_files = []
         all_verses_text = []
 
-        for idx, (ayah, words, audio_path, segments) in enumerate(selected):
+        for idx, (ayah, verse_text, audio_path) in enumerate(selected):
             bg_media = bg_list[idx % len(bg_list)] if bg_list else None
             seg_out = tmp / f"seg_{ayah}.mp4"
             render_verse_segment(
                 browser_path,
                 audio_path,
-                segments,
-                words,
+                verse_text,
                 ayah,
                 surah_name,
-                reciter_name,
                 bg_media,
                 seg_out,
                 tmp,
             )
             segment_files.append(seg_out)
-            all_verses_text.append(f"{' '.join(words)} ۝{to_arabic_num(ayah)}")
+            all_verses_text.append(f"{verse_text} ۝{to_arabic_num(ayah)}")
 
         concat_list = tmp / "segments.txt"
         concat_list.write_text(
@@ -702,11 +821,16 @@ def build_video():
         )
 
     print(f"تم إنشاء الفيديو بنجاح في:\n{output_file}")
-    range_label = to_arabic_num(a_start) if a_start == a_end else f"{to_arabic_num(a_start)}-{to_arabic_num(a_end)}"
+    range_label = (
+        to_arabic_num(a_start)
+        if a_start == a_end
+        else f"{to_arabic_num(a_start)}-{to_arabic_num(a_end)}"
+    )
     caption = (
         "﴿ " + " ".join(all_verses_text) + " ﴾\n\n"
         f"سورة {surah_name} • الآيات {range_label}\n"
-        f"القارئ: {reciter_name}"
+        f"{CHANNEL_NAME}\n"
+        f"{CHANNEL_FULL_URL}"
     )
     send_to_telegram(output_file, caption)
 
